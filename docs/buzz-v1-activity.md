@@ -163,8 +163,9 @@ The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
 conversation and thread rows, mentions, thread membership and DM resurfacing
 cannot disagree, and a later signal is added there. A client applying live
-events to its rows uses the same rule (below). Push does not use it yet: it
-still wakes for a reply for agents only.
+events to its rows uses the same rule (below). An agents-only reply can
+still wake a phone unless [agents-only filtering](#push) is enabled and
+the lease opts in. A direct mention in a reply still qualifies.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -289,7 +290,10 @@ change is that it aged out. `reset: true` means the marker is older than 30
 days, more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
 would not fit in a 1 MiB response plus room for 1,000 rows' read anchors and
-500 unread mentions (about 0.22 MiB more): discard the list and read page one.
+500 unread mentions (about 0.22 MiB more), or the relay asked every marker
+issued before a change to your list to start over (a change `since` cannot
+describe as rows). Discard the list and read page one; the marker that page
+returns is not reset again by the same change.
 
 `kinds` filters `rows` and the threads in `removed`. `removed` names the
 conversations you left whatever `kinds` asks for, so a view of threads alone
@@ -442,17 +446,16 @@ again.
     either the feed's `next` is null or `ids` also names, after it, one you
     hold.
 - **While connected, apply new messages to the rows yourself**, from the
-  events you already receive. A message becomes its conversation's preview and
-  makes the row unread when it is top-level or a reply broadcast to the
-  channel, is not yours, is not tagged `["audience","agents"]`, and the
-  conversation is not muted. A reply that is not yours and is not tagged
-  `["audience","agents"]` does the same for its thread's row. A message of yours
-  becomes the preview too, and reads the row if this client sent it. If it came
-  from elsewhere, leave `unread` as it is: a post from another device read the
-  row, but one the relay sent at its [scheduled](#scheduled-messages) time did
-  not. Only the relay knows which, so if the row is unread, read `since` about
-  a second later. A message that tags you is a mention only when it earns
-  attention.
+  events you already receive. A message becomes its conversation's preview when
+  it is top-level or a depth-1 reply broadcast to the channel, and a reply
+  becomes its thread's preview; one tagged `["audience","agents"]` becomes
+  neither. Either also makes that row unread, unless it is yours or the row is
+  muted; the preview changes regardless. A message of yours reads the row if
+  this client sent it. If it came from elsewhere, leave `unread` as it is: a
+  post from another device read the row, but one the relay sent at its
+  [scheduled](#scheduled-messages) time did not. Only the relay knows which, so
+  if the row is unread, read `since` about a second later. A message that tags
+  you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -522,6 +525,31 @@ again.
 - **Mark read only when the person reads.** A client sends `mark_through`
   when the person opens or scrolls a conversation or thread, never as a side
   effect of following, unfollowing or moving state over.
+- **Mark through the newest message the person was shown, by arrival.** Apps
+  list messages in the order they were written, so the last one is not always
+  the newest to arrive: an author's clock can be wrong, a message can be sent
+  late, and two can share a second. A row is read once its `preview`, the newest
+  to arrive, is read. When the person reaches the bottom, send `mark_through`
+  for the last message there that is an anchor of that channel or thread
+  ([Writes](#writes)); any other is `blocked` and reads nothing. If the person
+  was also shown the `preview.id` message, send that one too, in either order:
+  the position keeps the later arrival. If they were not shown it, do not send
+  it. The row then stays unread, however old the message's `created_at`.
+
+  Both marks belong to the same read of that channel or thread. The
+  `preview.id` you hold can be missing before the first read or stale after
+  a reconnect or deletion. Check the row returned by that read's `POST` or
+  the next `since` during the same visit. If the person saw the preview
+  during that read and you have not marked it, mark through it too, even
+  when `unread` is false. A muted row can still have an unread mention.
+  Stop checking when the person leaves the channel or thread.
+
+  If the person marks that scope unread on this device (with or without
+  a `message_id`) or a returned row shows a later rewind (`unread_from`),
+  stop checking for that read immediately. Discard any unsent extra mark,
+  even if queued. Recheck both conditions just before sending it. For
+  a mark already sent with an unknown outcome, follow the retry order in
+  [Writes](#writes).
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -551,11 +579,12 @@ The two keep independent read positions.
 - **`mark_through`** moves the read position forward to that message's arrival
   and clears a manual unread. It never moves back: an anchor that arrived at or
   before the current position changes only the flag. A channel anchor is a
-  message of the channel's timeline (top-level, or a broadcast reply); a thread
-  anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`. A thread mark that reaches the broadcast reply deciding its
-  conversation's unread (its preview, or the newest message from someone else
-  behind your own scheduled preview) also reads the conversation (see `unread`).
+  message of the channel's timeline (top-level, or a depth-1 broadcast reply); a
+  thread anchor is the thread's root or one of its replies. A "Mark as read"
+  command, which reads a row without showing it, sends its `preview.id`. A
+  thread mark that reaches the broadcast reply deciding its conversation's
+  unread (its preview, or the newest message from someone else behind your own
+  scheduled preview) also reads the conversation (see `unread`).
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -741,6 +770,68 @@ user actually saw. `mark_through` takes the greatest; only
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
 
+The relay never uses author times to guess what else the person saw. A message
+that arrived after the anchor stays unread, even if it is dated earlier and sits
+above the anchor in the list. A position is a single time, so a mark reads every
+message that arrived up to its anchor, including a backdated one the person was
+not shown.
+
+### Push
+
+Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
+`BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
+relay skips messages tagged `["audience","agents"]` unless they mention
+the lease author directly with a `p` tag. Group membership and workflow
+owner attribution do not count as direct mentions. An
+agents-only thread title stays quiet even when it mentions the reader.
+Subscriptions, including the phone's DM mute choices, still determine
+which messages can match. Already queued wakes keep their delivery rules.
+
+#### Push preview eligibility
+
+A relay serving this API with a push descriptor and `buzz-push-lease-v2`
+lists `buzz-v1-push-eligible` in NIP-11 `supported_extensions`. Check for both
+extensions before opting in. After an opaque wake, fetch messages normally
+and send candidate IDs to the same relay. Sign `POST /buzz/v1/push/eligible`
+as [above](#discovery-and-identity), with no query string. For example:
+
+```json
+{"installation_id":"phone","event_ids":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+```
+
+Use the lease's `d` tag as `installation_id`. The body may contain up to
+8192 bytes and must supply 1 to 64 distinct lowercase hex event IDs. A 200
+response contains an ordered subset, for example `{"eligible_event_ids":[]}`.
+The relay checks the signer, community, current opted-in lease generation,
+unexpired wake, message visibility and current suppression rules. Only completed
+wakes qualify. A batch claim can include unsent messages. A phone that
+checks before completion may get no preview. A completed retry can also
+reflect an ambiguous gateway response, so eligibility proves neither
+acceptance nor delivery. The request shares one two-second deadline from
+host policy through final authorization. Timeout returns HTTP 503.
+
+Present only returned candidates that the phone has not already shown. An
+empty result, a failed lookup or a missing extension after opt-in gives no
+permission to preview a message. Keep excluded candidates unmarked.
+
+#### Older phones and deploy order
+
+Before deploying the relay, apply the nullable lease migration. Leave
+`push_leases.skip_aware_generation` in place on rollback. Once SQLx records
+the migration, disable startup migrations on any older binary **before**
+restarting it. Set `BUZZ_AUTO_MIGRATE=false` or set `migrate.autoMigrate=false` in Helm.
+Otherwise the [older migrator](database.md#5-every-schema-change-is-backward-compatible-with-the-running-app)
+fails at startup with `VersionMissing`, even after all v2 leases expire.
+
+A renewal by an older relay changes the generation, so the previous
+opt-in no longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
+node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
+extension signals lease support alone. Before opting in, clients that
+need signed preview lookups must also check for `buzz-v1-push-eligible`.
+When deploying the preview API, keep advertisement off until every node
+can also serve signed `POST /buzz/v1/push/eligible` requests. On rollback,
+stop advertising first and keep serving lookups until existing leases expire.
+
 ## Moving over from NIP-RS
 
 The relay cannot read NIP-RS: its blobs are encrypted to their owner. Every
@@ -794,6 +885,11 @@ upgraded yet, after another device has upgraded, does not carry over once
 the person has marked or flagged unread on the upgraded device: the
 carryover is closed by the time the older device upgrades and sends it.
 
+When you post, your read position now moves to your message
+([Writes](#writes)), so earlier unread messages in that channel timeline or
+thread are read. NIP-RS left them unread. A message the relay sends at its
+[scheduled](#scheduled-messages) time does not move it.
+
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
 sending the `carry_unread` intents is client code: in buzz-app for the desktop
 and web app, and in buzz-mobile for the mobile app. Both hold and decrypt
@@ -810,7 +906,7 @@ relay and agree on every device.
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit; which message is the newest by anyone other than its author |
 | `thread_heads` | thread with a reply | newest reply with its arrival and text; which reply is the newest by anyone other than its author |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state and when it was last explicitly set (`state_set_at`), manual unread, when the person was last part of the thread, their change counter at their last write |
-| `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
+| `personal_read_accounts` | person | when unread tracking started, their change counter, the counter value below which markers must reset, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
 
 The event log is the truth. The two shared tables are caches of it that prove
